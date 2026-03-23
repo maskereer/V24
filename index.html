@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Regime Terminal v24 FINAL</title>
+
+<style>
+body { background:#0b0f14; color:#e6edf3; font-family:Arial; }
+.container { padding:10px; display:flex; flex-direction:column; gap:10px; }
+
+.card {
+  background:#111821;
+  padding:12px;
+  border-radius:10px;
+  border:1px solid #1f2a36;
+}
+
+.tabs { display:flex; gap:10px; }
+.tab { padding:8px; background:#1f2a36; border-radius:6px; cursor:pointer; }
+.active { background:#00ff9c; color:black; }
+
+.big { text-align:center; font-weight:bold; }
+.small { font-size:12px; color:#9aa4ad; }
+
+canvas { width:100%; height:200px; }
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+<div class="tabs">
+  <div class="tab active" onclick="switchTab('live')">LIVE</div>
+  <div class="tab" onclick="switchTab('backtest')">BACKTEST</div>
+</div>
+
+<div id="live">
+  <div class="card" id="status">Loading...</div>
+  <div class="card"><canvas id="chart"></canvas></div>
+  <div class="card" id="info"></div>
+  <div class="card" id="execution"></div>
+</div>
+
+<div id="backtest" style="display:none;">
+  <div class="card"><canvas id="equity"></canvas></div>
+  <div class="card" id="bt"></div>
+</div>
+
+</div>
+
+<script>
+
+function switchTab(t){
+  document.getElementById("live").style.display = t==="live"?"block":"none";
+  document.getElementById("backtest").style.display = t==="backtest"?"block":"none";
+}
+
+// ===== DATA =====
+
+async function fetchBTC(interval){
+  let r = await fetch(`https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=${interval}&limit=300`);
+  let d = await r.json();
+  return d.map(x=>parseFloat(x[4]));
+}
+
+async function fetchYahoo(symbol){
+  try{
+    let proxy="https://corsproxy.io/?";
+    let url=`https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?range=6mo&interval=1d`;
+    let r=await fetch(proxy+encodeURIComponent(url));
+    let d=await r.json();
+    return d.chart.result[0].indicators.quote[0].close.filter(x=>x!=null);
+  }catch{return null;}
+}
+
+// ===== MATH =====
+
+function corr(a,b){
+  let mA=a.reduce((x,y)=>x+y)/a.length;
+  let mB=b.reduce((x,y)=>x+y)/b.length;
+  let num=0,dA=0,dB=0;
+  for(let i=0;i<a.length;i++){
+    num+=(a[i]-mA)*(b[i]-mB);
+    dA+=(a[i]-mA)**2;
+    dB+=(b[i]-mB)**2;
+  }
+  return num/Math.sqrt(dA*dB);
+}
+
+function z(arr){
+  let m=arr.reduce((a,b)=>a+b)/arr.length;
+  let s=Math.sqrt(arr.map(x=>(x-m)**2).reduce((a,b)=>a+b)/arr.length);
+  return (arr[arr.length-1]-m)/s;
+}
+
+// ===== CHART =====
+
+function draw(canvasId,data){
+  let c=document.getElementById(canvasId);
+  let ctx=c.getContext("2d");
+  ctx.clearRect(0,0,c.width,c.height);
+
+  let max=Math.max(...data);
+  let min=Math.min(...data);
+
+  ctx.beginPath();
+  ctx.strokeStyle="#00ff9c";
+
+  data.forEach((v,i)=>{
+    let x=i*(c.width/data.length);
+    let y=c.height-((v-min)/(max-min))*c.height;
+    i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+  });
+
+  ctx.stroke();
+}
+
+// ===== LIVE =====
+
+async function run(){
+
+  document.getElementById("status").innerText="Fetching...";
+
+  let btc=await fetchBTC("1h");
+
+  let assets=[
+    {name:"OIL",sym:"CL=F"},
+    {name:"GOLD",sym:"GC=F"},
+    {name:"SILVER",sym:"SI=F"},
+    {name:"NASDAQ",sym:"^IXIC"},
+    {name:"DXY",sym:"DX-Y.NYB"}
+  ];
+
+  let pairs=[];
+
+  for(let a of assets){
+    let data=await fetchYahoo(a.sym);
+    if(!data) continue;
+
+    let len=Math.min(btc.length,data.length);
+    let b=btc.slice(-len);
+    let d=data.slice(-len);
+
+    let spread=d.map((v,i)=>v-b[i]);
+    let c=corr(b,d);
+    let zz=z(spread);
+
+    pairs.push({name:a.name,spread,c,zz,score:Math.abs(zz*c)});
+  }
+
+  pairs.sort((a,b)=>b.score-a.score);
+  let top=pairs[0];
+
+  draw("chart",top.spread);
+
+  let dir = top.c<0 ?
+    (top.zz<0?"LONG BTC / SHORT "+top.name:"SHORT BTC / LONG "+top.name)
+    :
+    (top.zz<0?"LONG BOTH":"SHORT BOTH");
+
+  document.getElementById("info").innerHTML=`
+    <div class="big">Leader: ${top.name}</div>
+    <div class="small">Z:${top.zz.toFixed(2)} Corr:${top.c.toFixed(2)}</div>
+  `;
+
+  document.getElementById("execution").innerHTML=`
+    <div class="big">${dir}</div>
+  `;
+
+  document.getElementById("status").innerText="LIVE";
+}
+
+// ===== BACKTEST MULTI =====
+
+async function backtest(){
+
+  let btc=await fetchBTC("1h");
+
+  let assets=[
+    {name:"OIL",sym:"CL=F"},
+    {name:"GOLD",sym:"GC=F"},
+    {name:"SILVER",sym:"SI=F"},
+    {name:"NASDAQ",sym:"^IXIC"},
+    {name:"DXY",sym:"DX-Y.NYB"}
+  ];
+
+  let equity=[0];
+  let wins=0,loss=0;
+
+  for(let a of assets){
+
+    let data=await fetchYahoo(a.sym);
+    if(!data) continue;
+
+    let len=Math.min(btc.length,data.length);
+    let b=btc.slice(-len);
+    let d=data.slice(-len);
+
+    for(let i=50;i<len-1;i++){
+
+      let spread=d.slice(i-50,i).map((v,j)=>v-b[i-50+j]);
+      let zz=z(spread);
+
+      if(Math.abs(zz)>1.8){
+
+        let future=(d[i+1]-b[i+1]);
+        let now=(d[i]-b[i]);
+
+        let pnl=(future-now)*(zz<0?1:-1);
+
+        equity.push(equity.at(-1)+pnl);
+
+        pnl>0?wins++:loss++;
+
+      }
+
+    }
+
+  }
+
+  draw("equity",equity);
+
+  let total=wins+loss;
+  let winrate=total?((wins/total)*100).toFixed(1):0;
+
+  document.getElementById("bt").innerHTML=`
+    <div class="big">MULTI ASSET BACKTEST</div>
+    <div class="small">Trades: ${total}</div>
+    <div class="small">Winrate: ${winrate}%</div>
+    <div class="small">Wins: ${wins} | Loss: ${loss}</div>
+  `;
+}
+
+run();
+backtest();
+setInterval(run,60000);
+
+</script>
+
+</body>
+</html>
